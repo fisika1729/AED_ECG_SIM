@@ -2,9 +2,13 @@
 /*
   ESP32 Synthetic ECG Simulator
   Board: ESP32-WROOM-32 DevKit V1
-  DAC: Internal 8-bit DAC, DAC1 / GPIO25
-  Output: GPIO25 -> 330k -> ECG_OUT -> 330R -> GND
-  Sample rate: 4000 samples/second
+  DAC: Internal 8-bit DAC2 / GPIO26 (I2S built-in DAC, I2S left channel)
+  Output: GPIO26 -> 220k -> ECG_OUT (divider midpoint) -> 270R -> GND
+  Sample rate: 20000 samples/second
+
+  ECG_OUT is measured between the 220k / 270R junction and GND.
+  The 220k and 270R form an approximately 816:1 divider:
+    V(ECG_OUT) = V(GPIO26) * 270 / (220000 + 270)
 
   Arduino-ESP32 core: 2.0.17
   Libraries:
@@ -42,21 +46,39 @@ const char* AP_PASSWORD = "ecgtest123";
 // --------------------------------------------------
 
 #define DAC_GPIO          26
-#define SAMPLE_RATE       4000
+// 20000 Hz instead of a low rate like 4000 Hz: the ESP32 I2S clock divider
+// (clkm_div_num) is only 8 bits wide. With the 160 MHz PLL_D2 clock and
+// 16-bit stereo slots, any rate below ~19.6 kHz overflows the divider.
+// 4000 Hz needs 1250, which truncates to 226 and runs at ~22.1 kHz instead,
+// making the R-R interval about 5.5x too short. 20000 Hz uses divider 250.
+#define SAMPLE_RATE       20000
 #define BLOCK_SIZE        128
 #define I2S_PORT          I2S_NUM_0
 
-// Divider: 330k / 330 ohm
-// Nominal divider ratio = 330 / 330330
-// Nominal DAC output step = 3.3V / 255
-// Nominal ECG output step = approximately 0.01294mV
+static_assert(SAMPLE_RATE >= 20000,
+              "SAMPLE_RATE must be >= 20000 Hz for the ESP32 I2S clock divider");
 
-const float DAC_STEP_MV = 0.01585f;
+// Divider: 220k top / 270 ohm bottom, output taken at the midpoint.
+const float DAC_VREF_V = 3.3f;
+const float DIVIDER_TOP_OHM = 220000.0f;
+const float DIVIDER_BOTTOM_OHM = 270.0f;
 
-const int DAC_MIDPOINT = 128;
+// Output voltage step per DAC code:
+//   (3.3V / 255) * (270 / (220000 + 270)) * 1000 = ~0.015863 mV
+const float DAC_STEP_MV =
+  (DAC_VREF_V / 255.0f) *
+  (DIVIDER_BOTTOM_OHM / (DIVIDER_TOP_OHM + DIVIDER_BOTTOM_OHM)) *
+  1000.0f;
 
-const float MIN_AMPLITUDE_MV = 0.1f;
-const float MAX_AMPLITUDE_MV = 1.5f;
+// DAC code used for waveform zero. The R wave is +1.0 and the deepest
+// negative deflection (VT S wave) is about -0.448. At 2.8 mV the peak needs
+// ~175 codes and the VT trough needs ~79 codes, so a baseline of 80 keeps the
+// whole waveform inside the 0..255 DAC range without clipping.
+const int DAC_BASELINE = 80;
+
+// R-wave amplitude at the divider midpoint, in millivolts.
+const float MIN_AMPLITUDE_MV = 1.36f;
+const float MAX_AMPLITUDE_MV = 2.8f;
 
 // --------------------------------------------------
 // Runtime settings
@@ -68,7 +90,7 @@ enum RhythmType {
 };
 
 volatile int heartRate = 75;
-volatile float amplitudeMv = 1.0f;
+volatile float amplitudeMv = 1.36f;
 volatile bool outputEnabled = true;
 volatile RhythmType selectedRhythm = RHYTHM_NSR;
 
@@ -164,19 +186,19 @@ void dacOutputTask(void* parameter) {
 
     for (int i = 0; i < BLOCK_SIZE; i++) {
 
-      int dacValue = DAC_MIDPOINT;
+      int dacValue = DAC_BASELINE;
 
       if (enabled) {
 
         float waveform = generateECG(phase, rhythm);
 
-        // Convert requested ECG amplitude in mV
-        // into DAC code changes.
+        // Convert requested R-wave amplitude in mV (measured at the
+        // divider midpoint) into DAC code changes.
         float voltageChangeCodes =
           waveform * amplitude / DAC_STEP_MV;
 
         dacValue =
-          DAC_MIDPOINT + (int)roundf(voltageChangeCodes);
+          DAC_BASELINE + (int)roundf(voltageChangeCodes);
 
         // Keep the DAC within its valid range.
         dacValue = constrain(dacValue, 0, 255);
@@ -246,6 +268,8 @@ void initializeDAC() {
     while (true) delay(1000);
   }
 
+  // In ESP-IDF's built-in DAC mapping, the I2S "left" channel is DAC2 on
+  // GPIO26 (I2S_DAC_CHANNEL_RIGHT_EN would select DAC1 on GPIO25).
   result = i2s_set_dac_mode(I2S_DAC_CHANNEL_LEFT_EN);
 
   if (result != ESP_OK) {
@@ -255,7 +279,9 @@ void initializeDAC() {
 
   i2s_zero_dma_buffer(I2S_PORT);
 
-  Serial.println("Internal DAC initialized on GPIO25");
+  Serial.println("Internal DAC2 initialized on GPIO26");
+  Serial.printf("Sample rate: %d Hz, DAC step: %.5f mV/code\n",
+                SAMPLE_RATE, DAC_STEP_MV);
 }
 
 // --------------------------------------------------
@@ -379,17 +405,17 @@ button {
   >
 
   <label>
-    ECG amplitude:
-    <span class="value" id="ampValue">1.0</span> mV
+    ECG R-wave amplitude:
+    <span class="value" id="ampValue">1.36</span> mV
   </label>
 
   <input
     type="range"
     id="amplitude"
-    min="0.1"
-    max="1.5"
-    step="0.1"
-    value="1.0"
+    min="1.36"
+    max="2.8"
+    step="0.01"
+    value="1.36"
     oninput="document.getElementById('ampValue').innerText=this.value"
   >
 
@@ -401,10 +427,11 @@ button {
 
 <div class="panel">
   <h3>Output configuration</h3>
-  <p>DAC: GPIO25</p>
-  <p>Sample rate: 4000 samples/second</p>
-  <p>Divider: 330 kΩ / 330 Ω</p>
-  <p>Output: ECG_OUT relative to GND</p>
+  <p>DAC: GPIO26 (DAC2, I2S left channel)</p>
+  <p>Sample rate: 20000 samples/second</p>
+  <p>Divider: 220 kΩ / 270 Ω</p>
+  <p>Output: 220 kΩ / 270 Ω junction (across 270 Ω) relative to GND</p>
+  <p>R-wave amplitude: 1.36–2.8 mV at the divider midpoint</p>
   <p>Amplitude is a nominal setting, not a calibrated measurement.</p>
 </div>
 
@@ -416,9 +443,10 @@ const canvas = document.getElementById("ecgCanvas");
 const ctx = canvas.getContext("2d");
 
 let bpm = 75;
-let amplitude = 1.0;
+let amplitude = 1.36;
 let rhythm = "nsr";
 let running = true;
+const MAX_AMPLITUDE_MV = 2.8;
 
 function gaussian(x, center, sigma) {
   let d = (x - center) / sigma;
@@ -483,7 +511,11 @@ function drawECG() {
     let x = i / (totalSamples - 1);
     let phase = (x * seconds * bpm / 60 + phaseOffset) % 1;
 
-    let yValue = running ? waveform(phase) * amplitude : 0;
+    // Scale the canvas to the 2.8 mV full-scale range so the larger
+    // R-wave amplitudes stay inside the plot.
+    let yValue = running
+      ? waveform(phase) * (amplitude / MAX_AMPLITUDE_MV)
+      : 0;
 
     let y = h / 2 - yValue * h / 3;
 
@@ -542,7 +574,8 @@ async function updateStatus() {
     document.getElementById("status").innerText =
       "Output: " + (running ? "RUNNING" : "STOPPED") +
       " | " + bpm + " BPM" +
-      " | " + amplitude.toFixed(1) + " mV";
+      " | RR " + Math.round(60000 / bpm) + " ms" +
+      " | R-wave " + amplitude.toFixed(2) + " mV";
 
   } catch(e) {
     document.getElementById("status").innerText =
@@ -583,7 +616,7 @@ void handleStatus() {
   snprintf(
     json,
     sizeof(json),
-    "{\"bpm\":%d,\"amplitude\":%.1f,\"running\":%s,\"rhythm\":\"%s\"}",
+    "{\"bpm\":%d,\"amplitude\":%.2f,\"running\":%s,\"rhythm\":\"%s\"}",
     bpm,
     amplitude,
     enabled ? "true" : "false",
@@ -611,6 +644,9 @@ void handleHeartRate() {
   portENTER_CRITICAL(&settingsMux);
   heartRate = bpm;
   portEXIT_CRITICAL(&settingsMux);
+
+  Serial.printf("Heart rate: %d BPM (RR = %.1f ms)\n",
+                bpm, 60000.0f / (float)bpm);
 
   server.send(200, "text/plain", "Heart rate updated");
 }
