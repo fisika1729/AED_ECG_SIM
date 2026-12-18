@@ -2,19 +2,35 @@
 /*
   ESP32 Synthetic ECG Simulator
   Board: ESP32-WROOM-32 DevKit V1
-  DAC: Internal 8-bit DAC2 / GPIO26 (I2S built-in DAC, I2S left channel)
-  Output: GPIO26 -> 220k -> ECG_OUT (divider midpoint) -> 270R -> GND
-  Sample rate: 20000 samples/second
+  DAC: MCP4822 12-bit SPI DAC (DAC A, gain 1x, internal 2.048 V reference)
+  Pins: CS = GPIO5, SCK = GPIO18, MOSI = GPIO23
+  Output: MCP4822 VOUTA --[1 MOhm]--> ECG_OUT --[1.5 kOhm]--> GND
+  Output range: 0 to 3 mV at ECG_OUT (2-resistor attenuator, no capacitor)
+  Update rate: 20000 samples/second
 
-  ECG_OUT is measured between the 220k / 270R junction and GND.
-  The 220k and 270R form an approximately 816:1 divider:
-    V(ECG_OUT) = V(GPIO26) * 270 / (220000 + 270)
+  The MCP4822 uses its internal 2.048 V reference. With gain 1x the
+  full-scale output is 2.048 V and one LSB is:
+    2.048 V / 4096 = 0.5 mV
+  The external 1 MOhm / 1.5 kOhm divider attenuates VOUTA to ECG_OUT by
+    1500 / (1,000,000 + 1500) = 1 / 667.67
+  The firmware therefore drives VOUTA over 0..2.003 V (codes 0..4006) so
+  ECG_OUT swings 0..3.0 mV with:
+    0.5 mV / 667.67 = 0.749 uV per DAC code
+  That restores the full smooth 12-bit resolution without any RC filter.
+
+  Hardware notes:
+    - Power the MCP4822 from 3.3 V; with VDD = 3.3 V use gain 1x (2.048 V FS).
+    - Tie LDAC to GND so each write updates VOUTA immediately.
+    - GPIO5 is a boot strapping pin; fit a pull-up on CS so it is high at boot.
+    - Probe ECG_OUT (the 1 MOhm / 1.5 kOhm junction), not VOUTA directly.
+    - Output impedance at ECG_OUT is about 1.5 kOhm; a 1 MOhm DSO or a
+      high-impedance AED input loads it by less than 0.2%.
 
   Arduino-ESP32 core: 2.0.17
   Libraries:
     - WiFi (built-in)
     - WebServer (built-in)
-    - driver/i2s.h (built-in)
+    - SPI (built-in)
 
   Rhythms:
     - Normal Sinus Rhythm (NSR)
@@ -28,7 +44,7 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <WebServer.h>
-#include "driver/i2s.h"
+#include <SPI.h>
 #include <math.h>
 
 // --------------------------------------------------
@@ -45,40 +61,57 @@ const char* AP_PASSWORD = "ecgtest123";
 // DAC and signal configuration
 // --------------------------------------------------
 
-#define DAC_GPIO          26
-// 20000 Hz instead of a low rate like 4000 Hz: the ESP32 I2S clock divider
-// (clkm_div_num) is only 8 bits wide. With the 160 MHz PLL_D2 clock and
-// 16-bit stereo slots, any rate below ~19.6 kHz overflows the divider.
-// 4000 Hz needs 1250, which truncates to 226 and runs at ~22.1 kHz instead,
-// making the R-R interval about 5.5x too short. 20000 Hz uses divider 250.
+#define MCP4822_CS_PIN    5
+#define MCP4822_SCK_PIN   18
+#define MCP4822_MOSI_PIN  23
+#define MCP4822_SPI_HZ    10000000UL
+
+// MCP4822 command word: DAC A, gain 1x, output active.
+//   bit 15: A/B select (0 = DAC A)
+//   bit 14: don't care
+//   bit 13: gain (0 = 1x, 1 = 2x)
+//   bit 12: shutdown (1 = active)
+//   bits 11..0: 12-bit data
+#define MCP4822_CMD_A_GAIN1_ACTIVE   0x1000
+
+// Internal reference is 2.048 V. With gain 1x, full scale is 2.048 V and
+// one LSB is 2.048 V / 4096 = 0.5 mV.
+const float MCP4822_VREF_MV = 2048.0f;
+const float MCP4822_LSB_MV = MCP4822_VREF_MV / 4096.0f;
+
+// External two-resistor attenuator (no capacitor):
+//   VOUTA --[1 MOhm]-- ECG_OUT --[1.5 kOhm]-- GND
+// Attenuation = 1500 / (1,000,000 + 1500) = 0.00149775 (1 : 667.67)
+const float ATTENUATION_TOP_OHM = 1000000.0f;
+const float ATTENUATION_BOTTOM_OHM = 1500.0f;
+const float OUTPUT_ATTENUATION =
+  ATTENUATION_BOTTOM_OHM /
+  (ATTENUATION_TOP_OHM + ATTENUATION_BOTTOM_OHM);
+
+// Effective resolution at ECG_OUT: 0.5 mV * 0.00149775 = 0.749 uV per code.
+const float OUTPUT_LSB_UV =
+  MCP4822_LSB_MV * 1000.0f * OUTPUT_ATTENUATION;
+
+// 20 kHz direct update rate; each tick advances the waveform phase and
+// writes one quantized 12-bit word to the MCP4822.
 #define SAMPLE_RATE       20000
-#define BLOCK_SIZE        128
-#define I2S_PORT          I2S_NUM_0
 
-static_assert(SAMPLE_RATE >= 20000,
-              "SAMPLE_RATE must be >= 20000 Hz for the ESP32 I2S clock divider");
+// Output waveform span (peak-to-peak) at ECG_OUT, in millivolts.
+const float MIN_AMPLITUDE_MV = 0.0f;
+const float MAX_AMPLITUDE_MV = 3.0f;
 
-// Divider: 220k top / 270 ohm bottom, output taken at the midpoint.
-const float DAC_VREF_V = 3.3f;
-const float DIVIDER_TOP_OHM = 220000.0f;
-const float DIVIDER_BOTTOM_OHM = 270.0f;
+// DAC code for the maximum 3.0 mV output: 2003 mV / 0.5 mV = 4006.
+const int MAX_OUTPUT_DAC_CODE = (int)lroundf(
+  MAX_AMPLITUDE_MV / OUTPUT_ATTENUATION / MCP4822_LSB_MV
+);
 
-// Output voltage step per DAC code:
-//   (3.3V / 255) * (270 / (220000 + 270)) * 1000 = ~0.015863 mV
-const float DAC_STEP_MV =
-  (DAC_VREF_V / 255.0f) *
-  (DIVIDER_BOTTOM_OHM / (DIVIDER_TOP_OHM + DIVIDER_BOTTOM_OHM)) *
-  1000.0f;
-
-// DAC code used for waveform zero. The R wave is +1.0 and the deepest
-// negative deflection (VT S wave) is about -0.448. At 2.8 mV the peak needs
-// ~175 codes and the VT trough needs ~79 codes, so a baseline of 80 keeps the
-// whole waveform inside the 0..255 DAC range without clipping.
-const int DAC_BASELINE = 80;
-
-// R-wave amplitude at the divider midpoint, in millivolts.
-const float MIN_AMPLITUDE_MV = 1.36f;
-const float MAX_AMPLITUDE_MV = 2.8f;
+// Approximate min/max of the raw waveform functions. Each waveform is
+// normalized by these bounds so the whole complex (including the negative
+// Q/S deflections) fits the unipolar 0..amplitude mV output without clipping.
+const float NSR_WAVE_MIN = -0.23886f;
+const float NSR_WAVE_MAX =  0.98892f;
+const float VT_WAVE_MIN  = -0.44831f;
+const float VT_WAVE_MAX  =  0.92676f;
 
 // --------------------------------------------------
 // Runtime settings
@@ -90,7 +123,7 @@ enum RhythmType {
 };
 
 volatile int heartRate = 75;
-volatile float amplitudeMv = 1.36f;
+volatile float amplitudeMv = 3.0f;
 volatile bool outputEnabled = true;
 volatile RhythmType selectedRhythm = RHYTHM_NSR;
 
@@ -158,130 +191,131 @@ float generateECG(float phase, RhythmType rhythm) {
 }
 
 // --------------------------------------------------
+// MCP4822 write
+// --------------------------------------------------
+
+void mcp4822Write(uint16_t value) {
+
+  uint16_t word =
+    MCP4822_CMD_A_GAIN1_ACTIVE | (value & 0x0FFF);
+
+  digitalWrite(MCP4822_CS_PIN, LOW);
+  SPI.transfer16(word);
+  digitalWrite(MCP4822_CS_PIN, HIGH);
+}
+
+// --------------------------------------------------
 // DAC output task
 // --------------------------------------------------
 
 void dacOutputTask(void* parameter) {
 
-  uint16_t samples[BLOCK_SIZE];
-
   float phase = 0.0f;
+
+  const uint32_t periodUs = 1000000UL / SAMPLE_RATE;
+  uint32_t nextTickUs = micros();
 
   while (true) {
 
-    int bpm;
-    float amplitude;
-    bool enabled;
-    RhythmType rhythm;
+    // Volatile 32-bit reads are atomic on the ESP32. They are intentionally
+    // not wrapped in settingsMux at 20 kHz to keep this loop lock-free;
+    // a setting change can take effect one tick (50 us) later.
+    int bpm = heartRate;
+    float amplitude = amplitudeMv;
+    bool enabled = outputEnabled;
+    RhythmType rhythm = selectedRhythm;
 
-    // Read settings safely
-    portENTER_CRITICAL(&settingsMux);
+    float waveMin =
+      (rhythm == RHYTHM_VT) ? VT_WAVE_MIN : NSR_WAVE_MIN;
 
-    bpm = heartRate;
-    amplitude = amplitudeMv;
-    enabled = outputEnabled;
-    rhythm = selectedRhythm;
+    float waveMax =
+      (rhythm == RHYTHM_VT) ? VT_WAVE_MAX : NSR_WAVE_MAX;
 
-    portEXIT_CRITICAL(&settingsMux);
+    uint16_t dacCode = 0;
 
-    for (int i = 0; i < BLOCK_SIZE; i++) {
+    if (enabled) {
 
-      int dacValue = DAC_BASELINE;
+      float waveform = generateECG(phase, rhythm);
 
-      if (enabled) {
+      // Map the full waveform (including negative deflections) onto 0..1.
+      float normalized =
+        (waveform - waveMin) / (waveMax - waveMin);
 
-        float waveform = generateECG(phase, rhythm);
+      normalized = constrain(normalized, 0.0f, 1.0f);
 
-        // Convert requested R-wave amplitude in mV (measured at the
-        // divider midpoint) into DAC code changes.
-        float voltageChangeCodes =
-          waveform * amplitude / DAC_STEP_MV;
+      // Requested voltage at ECG_OUT (0..3 mV), then scale up by the
+      // inverted attenuator to get the required VOUTA voltage (0..2.003 V).
+      float outputMv = normalized * amplitude;
+      float dacMv = outputMv / OUTPUT_ATTENUATION;
 
-        dacValue =
-          DAC_BASELINE + (int)roundf(voltageChangeCodes);
+      // Quantize VOUTA to the MCP4822's 0.5 mV steps (codes 0..4006 at 3 mV).
+      dacCode = (uint16_t)constrain(
+        (int)lroundf(dacMv / MCP4822_LSB_MV),
+        0,
+        4095
+      );
 
-        // Keep the DAC within its valid range.
-        dacValue = constrain(dacValue, 0, 255);
+      // Advance phase according to heart rate.
+      phase += (float)bpm / (60.0f * SAMPLE_RATE);
 
-        // Advance phase according to heart rate.
-        phase += (float)bpm / (60.0f * SAMPLE_RATE);
-
-        if (phase >= 1.0f) {
-          phase -= 1.0f;
-        }
+      if (phase >= 1.0f) {
+        phase -= 1.0f;
       }
-
-      // Built-in I2S DAC uses the upper 8 bits.
-      samples[i] = ((uint16_t)dacValue) << 8;
     }
 
-    size_t bytesWritten = 0;
+    mcp4822Write(dacCode);
 
-    i2s_write(
-      I2S_PORT,
-      samples,
-      sizeof(samples),
-      &bytesWritten,
-      portMAX_DELAY
-    );
+    // Pace at a fixed 50 us period (20 kHz). Busy-wait because the FreeRTOS
+    // tick is only 1 ms; this task owns core 0, Wi-Fi preempts it as needed.
+    nextTickUs += periodUs;
+
+    if ((int32_t)(micros() - nextTickUs) > 1000) {
+      // Resynchronise after a long stall (for example heavy Wi-Fi work).
+      nextTickUs = micros();
+    } else {
+      while ((int32_t)(micros() - nextTickUs) < 0) {
+      }
+    }
   }
 }
 
 // --------------------------------------------------
-// I2S DAC initialization
+// MCP4822 initialization
 // --------------------------------------------------
 
 void initializeDAC() {
 
-  i2s_config_t i2sConfig = {};
+  pinMode(MCP4822_CS_PIN, OUTPUT);
+  digitalWrite(MCP4822_CS_PIN, HIGH);
 
-  i2sConfig.mode =
-    (i2s_mode_t)(I2S_MODE_MASTER |
-                 I2S_MODE_TX |
-                 I2S_MODE_DAC_BUILT_IN);
-
-  i2sConfig.sample_rate = SAMPLE_RATE;
-  i2sConfig.bits_per_sample = I2S_BITS_PER_SAMPLE_16BIT;
-
-  i2sConfig.channel_format =
-    I2S_CHANNEL_FMT_ONLY_LEFT;
-
-  i2sConfig.communication_format =
-    I2S_COMM_FORMAT_STAND_MSB;
-
-  i2sConfig.intr_alloc_flags = 0;
-  i2sConfig.dma_buf_count = 8;
-  i2sConfig.dma_buf_len = BLOCK_SIZE;
-  i2sConfig.use_apll = false;
-  i2sConfig.tx_desc_auto_clear = true;
-  i2sConfig.fixed_mclk = 0;
-
-  esp_err_t result = i2s_driver_install(
-    I2S_PORT,
-    &i2sConfig,
-    0,
-    NULL
+  // SCK = 18, MISO unused, MOSI = 23, SS unused.
+  SPI.begin(
+    MCP4822_SCK_PIN,
+    -1,
+    MCP4822_MOSI_PIN,
+    -1
   );
 
-  if (result != ESP_OK) {
-    Serial.printf("I2S driver install failed: %d\n", result);
-    while (true) delay(1000);
-  }
+  SPI.setFrequency(MCP4822_SPI_HZ);
 
-  // In ESP-IDF's built-in DAC mapping, the I2S "left" channel is DAC2 on
-  // GPIO26 (I2S_DAC_CHANNEL_RIGHT_EN would select DAC1 on GPIO25).
-  result = i2s_set_dac_mode(I2S_DAC_CHANNEL_LEFT_EN);
+  // Start at 0 V.
+  mcp4822Write(0);
 
-  if (result != ESP_OK) {
-    Serial.printf("DAC initialization failed: %d\n", result);
-    while (true) delay(1000);
-  }
-
-  i2s_zero_dma_buffer(I2S_PORT);
-
-  Serial.println("Internal DAC2 initialized on GPIO26");
-  Serial.printf("Sample rate: %d Hz, DAC step: %.5f mV/code\n",
-                SAMPLE_RATE, DAC_STEP_MV);
+  Serial.println("MCP4822 DAC initialized");
+  Serial.printf("Pins: CS=%d SCK=%d MOSI=%d\n",
+                MCP4822_CS_PIN,
+                MCP4822_SCK_PIN,
+                MCP4822_MOSI_PIN);
+  Serial.printf("Update rate: %d Hz, ECG_OUT range: 0-%.1f mV\n",
+                SAMPLE_RATE,
+                MAX_AMPLITUDE_MV);
+  Serial.printf("Attenuator: 1 MOhm / 1.5 kOhm (1 : %.1f), no capacitor\n",
+                1.0f / OUTPUT_ATTENUATION);
+  Serial.printf("Resolution: %.3f uV per DAC code at ECG_OUT\n",
+                OUTPUT_LSB_UV);
+  Serial.printf("Peak DAC code: %d (VOUTA %.3f V)\n",
+                MAX_OUTPUT_DAC_CODE,
+                (float)MAX_OUTPUT_DAC_CODE * MCP4822_LSB_MV / 1000.0f);
 }
 
 // --------------------------------------------------
@@ -405,18 +439,18 @@ button {
   >
 
   <label>
-    ECG R-wave amplitude:
-    <span class="value" id="ampValue">1.36</span> mV
+    Output span (peak-to-peak):
+    <span class="value" id="ampValue">3.0</span> mV
   </label>
 
   <input
     type="range"
     id="amplitude"
-    min="1.36"
-    max="2.8"
-    step="0.01"
-    value="1.36"
-    oninput="document.getElementById('ampValue').innerText=this.value"
+    min="0"
+    max="3"
+    step="0.1"
+    value="3"
+    oninput="document.getElementById('ampValue').innerText=Number(this.value).toFixed(1)"
   >
 
   <button onclick="applySettings()">Apply settings</button>
@@ -427,11 +461,12 @@ button {
 
 <div class="panel">
   <h3>Output configuration</h3>
-  <p>DAC: GPIO26 (DAC2, I2S left channel)</p>
-  <p>Sample rate: 20000 samples/second</p>
-  <p>Divider: 220 kΩ / 270 Ω</p>
-  <p>Output: 220 kΩ / 270 Ω junction (across 270 Ω) relative to GND</p>
-  <p>R-wave amplitude: 1.36–2.8 mV at the divider midpoint</p>
+  <p>DAC: MCP4822 (12-bit SPI), DAC A, gain 1x, internal 2.048 V reference, VDD 3.3 V</p>
+  <p>Pins: CS GPIO5, SCK GPIO18, MOSI GPIO23, LDAC to GND</p>
+  <p>Attenuator: 1 MΩ VOUTA → ECG_OUT, 1.5 kΩ ECG_OUT → GND (no capacitor)</p>
+  <p>Update rate: 20000 samples/second</p>
+  <p>Output: 0–3 mV at ECG_OUT, ~0.75 µV per code (codes 0–4006, VOUTA 0–2.003 V)</p>
+  <p>Span: 0–3 mV peak-to-peak</p>
   <p>Amplitude is a nominal setting, not a calibrated measurement.</p>
 </div>
 
@@ -443,10 +478,10 @@ const canvas = document.getElementById("ecgCanvas");
 const ctx = canvas.getContext("2d");
 
 let bpm = 75;
-let amplitude = 1.36;
+let amplitude = 3;
 let rhythm = "nsr";
 let running = true;
-const MAX_AMPLITUDE_MV = 2.8;
+const MAX_AMPLITUDE_MV = 3;
 
 function gaussian(x, center, sigma) {
   let d = (x - center) / sigma;
@@ -511,13 +546,18 @@ function drawECG() {
     let x = i / (totalSamples - 1);
     let phase = (x * seconds * bpm / 60 + phaseOffset) % 1;
 
-    // Scale the canvas to the 2.8 mV full-scale range so the larger
-    // R-wave amplitudes stay inside the plot.
-    let yValue = running
-      ? waveform(phase) * (amplitude / MAX_AMPLITUDE_MV)
+    // Match the device mapping: normalize the full waveform (including
+    // negative deflections) onto 0..1, then scale to the output span.
+    let wMin = rhythm === "vt" ? -0.44831 : -0.23886;
+    let wMax = rhythm === "vt" ? 0.92676 : 0.98892;
+
+    let normalized = (waveform(phase) - wMin) / (wMax - wMin);
+
+    let level = running
+      ? normalized * (amplitude / MAX_AMPLITUDE_MV)
       : 0;
 
-    let y = h / 2 - yValue * h / 3;
+    let y = h - (h * 0.1 + level * h * 0.8);
 
     if (i === 0) {
       ctx.moveTo(x * w, y);
@@ -575,7 +615,7 @@ async function updateStatus() {
       "Output: " + (running ? "RUNNING" : "STOPPED") +
       " | " + bpm + " BPM" +
       " | RR " + Math.round(60000 / bpm) + " ms" +
-      " | R-wave " + amplitude.toFixed(2) + " mV";
+      " | Span " + amplitude.toFixed(1) + " mV";
 
   } catch(e) {
     document.getElementById("status").innerText =
@@ -812,7 +852,12 @@ void setup() {
 
   initializeDAC();
 
-  // Start continuous DAC generation.
+  // The 20 kHz DAC task busy-waits on core 0 so the idle task there never
+  // runs; disable the core 0 task watchdog for this bench simulator.
+  disableCore0WDT();
+
+  // Start continuous DAC generation on core 0 so the web server (loopTask
+  // on core 1) keeps running.
   xTaskCreatePinnedToCore(
     dacOutputTask,
     "ECG_DAC_Task",
@@ -820,7 +865,7 @@ void setup() {
     NULL,
     3,
     NULL,
-    1
+    0
   );
 
   initializeWiFi();
